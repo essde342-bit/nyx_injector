@@ -4,8 +4,6 @@
 #include <vector>
 #include <string>
 #include <fstream>
-#include <thread>
-#include <chrono>
 
 #pragma comment(lib, "ntdll.lib")
 
@@ -53,35 +51,16 @@ typedef struct _SYSTEM_HANDLE_INFORMATION {
 } SYSTEM_HANDLE_INFORMATION, *PSYSTEM_HANDLE_INFORMATION;
 
 typedef NTSTATUS(NTAPI* _NtDuplicateObject)(
-    HANDLE SourceProcessHandle,
-    HANDLE SourceHandle,
-    HANDLE TargetProcessHandle,
-    PHANDLE TargetHandle,
-    ACCESS_MASK DesiredAccess,
-    ULONG Attributes,
-    ULONG Options
-);
+    HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG);
 
 typedef NTSTATUS(NTAPI* _RtlAdjustPrivilege)(
-    ULONG Privilege,
-    BOOLEAN Enable,
-    BOOLEAN CurrentThread,
-    PBOOLEAN Enabled
-);
+    ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
 
 typedef NTSTATUS(NTAPI* _NtQuerySystemInformation)(
-    ULONG SystemInformationClass,
-    PVOID SystemInformation,
-    ULONG SystemInformationLength,
-    PULONG ReturnLength
-);
+    ULONG, PVOID, ULONG, PULONG);
 
 typedef NTSTATUS(NTAPI* _NtOpenProcess)(
-    PHANDLE            ProcessHandle,
-    ACCESS_MASK        DesiredAccess,
-    POBJECT_ATTRIBUTES ObjectAttributes,
-    PCLIENT_ID         ClientId
-);
+    PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
 
 // ═══════════════════════════════════════════
 // Manual map structures
@@ -104,10 +83,24 @@ struct MANUAL_MAPPING_DATA {
 
 #define RELOC_FLAG(x) ((x >> 12) == IMAGE_REL_BASED_DIR64)
 
-// ═══════════════════════════════════════════
-// Shellcode — runs inside target process
-// ═══════════════════════════════════════════
+// Shellcode declaration
 void __stdcall Shellcode(MANUAL_MAPPING_DATA* pData);
+void __stdcall ShellcodeEnd();
+
+// ═══════════════════════════════════════════
+// Admin check
+// ═══════════════════════════════════════════
+bool IsAdmin() {
+    BOOL isAdmin = FALSE;
+    PSID adminGroup = NULL;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+        DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminGroup)) {
+        CheckTokenMembership(NULL, adminGroup, &isAdmin);
+        FreeSid(adminGroup);
+    }
+    return isAdmin;
+}
 
 // ═══════════════════════════════════════════
 // Handle Hijacking
@@ -123,11 +116,9 @@ HANDLE HijackProcessHandle(DWORD targetPid) {
     if (!NtQuerySystemInformation || !NtDuplicateObject || !RtlAdjustPrivilege)
         return nullptr;
 
-    // Enable SeDebugPrivilege
     BOOLEAN enabled = FALSE;
     RtlAdjustPrivilege(SeDebugPriv, TRUE, FALSE, &enabled);
 
-    // Query system handles
     ULONG bufferSize = 0x10000;
     PSYSTEM_HANDLE_INFORMATION handleInfo = nullptr;
 
@@ -135,14 +126,14 @@ HANDLE HijackProcessHandle(DWORD targetPid) {
         handleInfo = (PSYSTEM_HANDLE_INFORMATION)malloc(bufferSize);
         if (!handleInfo) return nullptr;
 
-        NTSTATUS status = NtQuerySystemInformation(SystemHandleInformation, handleInfo, bufferSize, &bufferSize);
+        NTSTATUS status = NtQuerySystemInformation(
+            SystemHandleInformation, handleInfo, bufferSize, &bufferSize);
         if (NT_SUCCESS(status)) break;
 
         free(handleInfo);
         handleInfo = nullptr;
         bufferSize *= 2;
-
-        if (bufferSize > 0x10000000) return nullptr; // 256MB limit
+        if (bufferSize > 0x10000000) return nullptr;
     }
 
     HANDLE hTarget = nullptr;
@@ -153,26 +144,18 @@ HANDLE HijackProcessHandle(DWORD targetPid) {
         if (handle.ProcessId != targetPid) continue;
         if (handle.ObjectTypeNumber != ProcessHandleType) continue;
 
-        // Skip handles with insufficient access
-        ACCESS_MASK needed = PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-                             PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION;
+        ACCESS_MASK needed = PROCESS_VM_READ | PROCESS_VM_WRITE |
+            PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION;
         if ((handle.GrantedAccess & needed) != needed) continue;
 
-        // Open the process that owns the handle
         HANDLE hOwnerProcess = OpenProcess(PROCESS_DUP_HANDLE, FALSE, handle.ProcessId);
         if (!hOwnerProcess) continue;
 
-        // Duplicate the handle into our process
         HANDLE hDuplicated = nullptr;
         NTSTATUS status = NtDuplicateObject(
-            hOwnerProcess,
-            (HANDLE)handle.Handle,
-            GetCurrentProcess(),
-            &hDuplicated,
-            PROCESS_ALL_ACCESS,
-            0,
-            0
-        );
+            hOwnerProcess, (HANDLE)handle.Handle,
+            GetCurrentProcess(), &hDuplicated,
+            PROCESS_ALL_ACCESS, 0, 0);
 
         CloseHandle(hOwnerProcess);
 
@@ -184,14 +167,14 @@ HANDLE HijackProcessHandle(DWORD targetPid) {
 
     if (handleInfo) free(handleInfo);
 
-    // Fallback: direct NtOpenProcess if hijacking failed
+    // Fallback
     if (!hTarget) {
         auto NtOpenProcess = (_NtOpenProcess)GetProcAddress(ntdll, "NtOpenProcess");
         if (NtOpenProcess) {
-            CLIENT_ID cid{ (PVOID)targetPid, nullptr };
+            CLIENT_ID cid{};
+            cid.UniqueProcess = (PVOID)targetPid;
             OBJECT_ATTRIBUTES oa{};
             oa.Length = sizeof(oa);
-
             NTSTATUS status = NtOpenProcess(&hTarget, PROCESS_ALL_ACCESS, &oa, &cid);
             if (!NT_SUCCESS(status)) hTarget = nullptr;
         }
@@ -201,7 +184,7 @@ HANDLE HijackProcessHandle(DWORD targetPid) {
 }
 
 // ═══════════════════════════════════════════
-// Find process by name
+// Find process
 // ═══════════════════════════════════════════
 DWORD FindProcess(const char* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -218,24 +201,22 @@ DWORD FindProcess(const char* name) {
             }
         } while (Process32Next(snap, &pe));
     }
-
     CloseHandle(snap);
     return 0;
 }
 
-// ═══════════════════════════════════════════
-// Wait for process
-// ═══════════════════════════════════════════
-DWORD WaitForProcess(const char* name, int timeoutSec = 30) {
-    auto start = std::chrono::steady_clock::now();
+DWORD FindGameProcess() {
+    DWORD pid = FindProcess("cs2.exe");
+    if (!pid) pid = FindProcess("cs2_shim.exe");
+    return pid;
+}
+
+DWORD WaitForGameProcess(int timeoutSec = 60) {
+    auto start = GetTickCount64();
     while (true) {
-        DWORD pid = FindProcess(name);
+        DWORD pid = FindGameProcess();
         if (pid) return pid;
-
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::steady_clock::now() - start).count();
-        if (elapsed >= timeoutSec) return 0;
-
+        if (GetTickCount64() - start > (ULONGLONG)timeoutSec * 1000) return 0;
         Sleep(200);
     }
 }
@@ -245,23 +226,13 @@ DWORD WaitForProcess(const char* name, int timeoutSec = 30) {
 // ═══════════════════════════════════════════
 bool ValidatePE(BYTE* data, SIZE_T size) {
     if (size < sizeof(IMAGE_DOS_HEADER)) return false;
-
-    auto dosHeader = (IMAGE_DOS_HEADER*)data;
-    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) return false; // MZ
-
-    if (dosHeader->e_lfanew + sizeof(IMAGE_NT_HEADERS) > size) return false;
-
-    auto ntHeaders = (IMAGE_NT_HEADERS*)(data + dosHeader->e_lfanew);
-    if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) return false; // PE
-
-#ifdef _WIN64
-    if (ntHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return false;
-#else
-    if (ntHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_I386) return false;
-#endif
-
-    if (!(ntHeaders->FileHeader.Characteristics & IMAGE_FILE_DLL)) return false;
-
+    auto dos = (IMAGE_DOS_HEADER*)data;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    if (dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) > size) return false;
+    auto nt = (IMAGE_NT_HEADERS*)(data + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return false;
+    if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL)) return false;
     return true;
 }
 
@@ -274,20 +245,20 @@ bool ManualMap(HANDLE hProc, BYTE* pSrcData, SIZE_T fileSize) {
         return false;
     }
 
-    auto pOldNtHeader = (IMAGE_NT_HEADERS*)(pSrcData + ((IMAGE_DOS_HEADER*)pSrcData)->e_lfanew);
-    auto pOldOptHeader = &pOldNtHeader->OptionalHeader;
-    auto pOldFileHeader = &pOldNtHeader->FileHeader;
+    auto pNtHeaders = (IMAGE_NT_HEADERS*)(pSrcData + ((IMAGE_DOS_HEADER*)pSrcData)->e_lfanew);
+    auto pOptHeader = &pNtHeaders->OptionalHeader;
+    auto pFileHeader = &pNtHeaders->FileHeader;
 
-    // Allocate memory in target
     BYTE* pTargetBase = (BYTE*)VirtualAllocEx(hProc, nullptr,
-        pOldOptHeader->SizeOfImage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        pOptHeader->SizeOfImage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!pTargetBase) {
         std::cout << "[-] VirtualAllocEx failed: " << GetLastError() << "\n";
         return false;
     }
 
     DWORD oldp = 0;
-    VirtualProtectEx(hProc, pTargetBase, pOldOptHeader->SizeOfImage, PAGE_EXECUTE_READWRITE, &oldp);
+    VirtualProtectEx(hProc, pTargetBase, pOptHeader->SizeOfImage,
+        PAGE_EXECUTE_READWRITE, &oldp);
 
     MANUAL_MAPPING_DATA data{};
     data.pLoadLibraryA = (f_LoadLibraryA)LoadLibraryA;
@@ -298,22 +269,22 @@ bool ManualMap(HANDLE hProc, BYTE* pSrcData, SIZE_T fileSize) {
     data.reservedParam = nullptr;
     data.SEHSupport = TRUE;
 
-    // Write PE header
+    // Write header
     if (!WriteProcessMemory(hProc, pTargetBase, pSrcData, 0x1000, nullptr)) {
-        std::cout << "[-] Failed to write PE header\n";
+        std::cout << "[-] Write header failed\n";
         VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
         return false;
     }
 
     // Write sections
-    auto pSectionHeader = IMAGE_FIRST_SECTION(pOldNtHeader);
-    for (UINT i = 0; i < pOldFileHeader->NumberOfSections; i++, pSectionHeader++) {
-        if (pSectionHeader->SizeOfRawData) {
+    auto pSection = IMAGE_FIRST_SECTION(pNtHeaders);
+    for (UINT i = 0; i < pFileHeader->NumberOfSections; i++, pSection++) {
+        if (pSection->SizeOfRawData) {
             if (!WriteProcessMemory(hProc,
-                pTargetBase + pSectionHeader->VirtualAddress,
-                pSrcData + pSectionHeader->PointerToRawData,
-                pSectionHeader->SizeOfRawData, nullptr)) {
-                std::cout << "[-] Failed to write section " << i << "\n";
+                pTargetBase + pSection->VirtualAddress,
+                pSrcData + pSection->PointerToRawData,
+                pSection->SizeOfRawData, nullptr)) {
+                std::cout << "[-] Write section " << i << " failed\n";
                 VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
                 return false;
             }
@@ -330,38 +301,53 @@ bool ManualMap(HANDLE hProc, BYTE* pSrcData, SIZE_T fileSize) {
     WriteProcessMemory(hProc, mappingData, &data, sizeof(data), nullptr);
 
     // Write shellcode
-    void* pShellcode = VirtualAllocEx(hProc, nullptr, 0x1000,
+    SIZE_T shellcodeSize = (SIZE_T)((BYTE*)ShellcodeEnd - (BYTE*)Shellcode);
+    if (shellcodeSize == 0 || shellcodeSize > 0x1000) shellcodeSize = 0x1000;
+
+    void* pShellcode = VirtualAllocEx(hProc, nullptr, shellcodeSize,
         MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!pShellcode) {
         VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(hProc, mappingData, 0, MEM_RELEASE);
         return false;
     }
-    WriteProcessMemory(hProc, pShellcode, (void*)Shellcode, 0x1000, nullptr);
+    WriteProcessMemory(hProc, pShellcode, (void*)Shellcode, shellcodeSize, nullptr);
 
-    std::cout << "[*] Mapped at: 0x" << std::hex << (uintptr_t)pTargetBase << std::dec << "\n";
+    std::cout << "[*] Target base: 0x" << std::hex << (uintptr_t)pTargetBase << std::dec << "\n";
 
-    // Execute shellcode
+    // Execute
     HANDLE hThread = CreateRemoteThread(hProc, nullptr, 0,
         (LPTHREAD_START_ROUTINE)pShellcode, mappingData, 0, nullptr);
     if (!hThread) {
-        std::cout << "[-] CreateRemoteThread failed: " << GetLastError() << "\n";
+        DWORD err = GetLastError();
+        std::cout << "[-] CreateRemoteThread failed: " << err << "\n";
+        if (err == 5) std::cout << "    Run as Administrator!\n";
         VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(hProc, mappingData, 0, MEM_RELEASE);
         VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
         return false;
     }
 
-    // Wait for completion
-    WaitForSingleObject(hThread, 10000);
+    // Wait for result with polling
+    MANUAL_MAPPING_DATA result{};
+    int waitCount = 0;
+    while (waitCount < 1000) {
+        ReadProcessMemory(hProc, mappingData, &result, sizeof(result), nullptr);
+        if (result.hMod != nullptr) break;
+
+        DWORD exitCode = 0;
+        GetExitCodeThread(hThread, &exitCode);
+        if (exitCode != STILL_ACTIVE && result.hMod == nullptr) {
+            std::cout << "[-] Shellcode thread exited unexpectedly\n";
+            break;
+        }
+        Sleep(10);
+        waitCount++;
+    }
     CloseHandle(hThread);
 
-    // Check result
-    MANUAL_MAPPING_DATA result{};
-    ReadProcessMemory(hProc, mappingData, &result, sizeof(result), nullptr);
-
     if (result.hMod == (HINSTANCE)0x404040) {
-        std::cout << "[-] Shellcode error: invalid mapping pointer\n";
+        std::cout << "[-] Shellcode error: bad mapping pointer\n";
         VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
         VirtualFreeEx(hProc, mappingData, 0, MEM_RELEASE);
         VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
@@ -369,72 +355,75 @@ bool ManualMap(HANDLE hProc, BYTE* pSrcData, SIZE_T fileSize) {
     }
 
     if (result.hMod == (HINSTANCE)0x505050) {
-        std::cout << "[!] Warning: SEH exception support failed\n";
+        std::cout << "[!] SEH support failed (non-critical)\n";
     }
 
-    // ═══════════════════════════════════════════
-    // Cleanup: erase headers, clear sections, fix protections
-    // ═══════════════════════════════════════════
+    if (result.hMod == nullptr) {
+        std::cout << "[-] Timeout waiting for shellcode result\n";
+        VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
+        VirtualFreeEx(hProc, mappingData, 0, MEM_RELEASE);
+        VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
+        return false;
+    }
+
+    // ═══ Cleanup ═══
 
     // Erase PE header
     BYTE emptyBuf[0x1000] = {};
     WriteProcessMemory(hProc, pTargetBase, emptyBuf, 0x1000, nullptr);
     std::cout << "[+] PE headers erased\n";
 
-    // Clear unneeded sections (.rsrc, .reloc, .pdata)
-    pSectionHeader = IMAGE_FIRST_SECTION(pOldNtHeader);
-    for (UINT i = 0; i < pOldFileHeader->NumberOfSections; i++, pSectionHeader++) {
-        if (pSectionHeader->Misc.VirtualSize) {
-            const char* secName = (const char*)pSectionHeader->Name;
-            if (strcmp(secName, ".pdata") == 0 ||
-                strcmp(secName, ".rsrc") == 0 ||
-                strcmp(secName, ".reloc") == 0) {
-                WriteProcessMemory(hProc, pTargetBase + pSectionHeader->VirtualAddress,
-                    emptyBuf, min(pSectionHeader->Misc.VirtualSize, (DWORD)0x1000), nullptr);
-                std::cout << "[+] Section " << secName << " cleared\n";
+    // Clear .rsrc, .reloc, .pdata
+    pSection = IMAGE_FIRST_SECTION(pNtHeaders);
+    for (UINT i = 0; i < pFileHeader->NumberOfSections; i++, pSection++) {
+        if (pSection->Misc.VirtualSize) {
+            const char* name = (const char*)pSection->Name;
+            if (strcmp(name, ".pdata") == 0 || strcmp(name, ".rsrc") == 0 ||
+                strcmp(name, ".reloc") == 0) {
+                SIZE_T clearSize = min((SIZE_T)pSection->Misc.VirtualSize, (SIZE_T)0x1000);
+                WriteProcessMemory(hProc, pTargetBase + pSection->VirtualAddress,
+                    emptyBuf, clearSize, nullptr);
             }
         }
     }
+    std::cout << "[+] Unneeded sections cleared\n";
 
-    // Adjust section protections
-    pSectionHeader = IMAGE_FIRST_SECTION(pOldNtHeader);
-    for (UINT i = 0; i < pOldFileHeader->NumberOfSections; i++, pSectionHeader++) {
-        if (pSectionHeader->Misc.VirtualSize) {
-            DWORD newProt = PAGE_READONLY;
-            if (pSectionHeader->Characteristics & IMAGE_SCN_MEM_WRITE)
-                newProt = PAGE_READWRITE;
-            else if (pSectionHeader->Characteristics & IMAGE_SCN_MEM_EXECUTE)
-                newProt = PAGE_EXECUTE_READ;
-
-            DWORD oldProt;
-            VirtualProtectEx(hProc, pTargetBase + pSectionHeader->VirtualAddress,
-                pSectionHeader->Misc.VirtualSize, newProt, &oldProt);
+    // Adjust protections
+    pSection = IMAGE_FIRST_SECTION(pNtHeaders);
+    for (UINT i = 0; i < pFileHeader->NumberOfSections; i++, pSection++) {
+        if (pSection->Misc.VirtualSize) {
+            DWORD prot = PAGE_READONLY;
+            if (pSection->Characteristics & IMAGE_SCN_MEM_WRITE) prot = PAGE_READWRITE;
+            else if (pSection->Characteristics & IMAGE_SCN_MEM_EXECUTE) prot = PAGE_EXECUTE_READ;
+            DWORD old;
+            VirtualProtectEx(hProc, pTargetBase + pSection->VirtualAddress,
+                pSection->Misc.VirtualSize, prot, &old);
         }
     }
-    std::cout << "[+] Section protections adjusted\n";
+    std::cout << "[+] Protections adjusted\n";
 
     // Clear shellcode
-    WriteProcessMemory(hProc, pShellcode, emptyBuf, 0x1000, nullptr);
+    WriteProcessMemory(hProc, pShellcode, emptyBuf, shellcodeSize, nullptr);
     VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
     VirtualFreeEx(hProc, mappingData, 0, MEM_RELEASE);
-    std::cout << "[+] Shellcode cleaned\n";
+    std::cout << "[+] Shellcode wiped\n";
 
     return true;
 }
 
 // ═══════════════════════════════════════════
-// Shellcode implementation
+// Shellcode
 // ═══════════════════════════════════════════
 #pragma runtime_checks("", off)
 #pragma optimize("", off)
+#pragma code_seg(".shell")
+
 void __stdcall Shellcode(MANUAL_MAPPING_DATA* pData) {
-    if (!pData) {
-        pData->hMod = (HINSTANCE)0x404040;
-        return;
-    }
+    if (!pData) { pData->hMod = (HINSTANCE)0x404040; return; }
 
     BYTE* pBase = pData->pbase;
-    auto* pOpt = &((IMAGE_NT_HEADERS*)(pBase + ((IMAGE_DOS_HEADER*)(uintptr_t)pBase)->e_lfanew))->OptionalHeader;
+    auto* pOpt = &((IMAGE_NT_HEADERS*)(pBase +
+        ((IMAGE_DOS_HEADER*)(uintptr_t)pBase)->e_lfanew))->OptionalHeader;
 
     auto _LoadLibraryA = pData->pLoadLibraryA;
     auto _GetProcAddress = pData->pGetProcAddress;
@@ -442,82 +431,83 @@ void __stdcall Shellcode(MANUAL_MAPPING_DATA* pData) {
     auto _DllMain = (f_DllEntry)(pBase + pOpt->AddressOfEntryPoint);
 
     // Relocations
-    BYTE* LocationDelta = pBase - pOpt->ImageBase;
-    if (LocationDelta) {
+    BYTE* delta = pBase - pOpt->ImageBase;
+    if (delta) {
         if (pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size) {
-            auto* pRelocData = (IMAGE_BASE_RELOCATION*)(pBase + pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress);
-            auto* pRelocEnd = (IMAGE_BASE_RELOCATION*)((uintptr_t)pRelocData + pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size);
+            auto* reloc = (IMAGE_BASE_RELOCATION*)(pBase +
+                pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress);
+            auto* relocEnd = (IMAGE_BASE_RELOCATION*)((uintptr_t)reloc +
+                pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size);
 
-            while (pRelocData < pRelocEnd && pRelocData->SizeOfBlock) {
-                UINT numEntries = (pRelocData->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
-                WORD* pRelativeInfo = (WORD*)(pRelocData + 1);
-
-                for (UINT i = 0; i < numEntries; i++, pRelativeInfo++) {
-                    if (RELOC_FLAG(*pRelativeInfo)) {
-                        UINT_PTR* pPatch = (UINT_PTR*)(pBase + pRelocData->VirtualAddress + ((*pRelativeInfo) & 0xFFF));
-                        *pPatch += (UINT_PTR)LocationDelta;
+            while (reloc < relocEnd && reloc->SizeOfBlock) {
+                UINT count = (reloc->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+                WORD* info = (WORD*)(reloc + 1);
+                for (UINT i = 0; i < count; i++, info++) {
+                    if (RELOC_FLAG(*info)) {
+                        UINT_PTR* patch = (UINT_PTR*)(pBase + reloc->VirtualAddress + (*info & 0xFFF));
+                        *patch += (UINT_PTR)delta;
                     }
                 }
-                pRelocData = (IMAGE_BASE_RELOCATION*)((BYTE*)pRelocData + pRelocData->SizeOfBlock);
+                reloc = (IMAGE_BASE_RELOCATION*)((BYTE*)reloc + reloc->SizeOfBlock);
             }
         }
     }
 
-    // Import resolution
+    // Imports
     if (pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size) {
-        auto* pImportDescr = (IMAGE_IMPORT_DESCRIPTOR*)(pBase + pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
-        while (pImportDescr->Name) {
-            char* szMod = (char*)(pBase + pImportDescr->Name);
-            HINSTANCE hDll = _LoadLibraryA(szMod);
+        auto* importDesc = (IMAGE_IMPORT_DESCRIPTOR*)(pBase +
+            pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        while (importDesc->Name) {
+            char* modName = (char*)(pBase + importDesc->Name);
+            HINSTANCE hDll = _LoadLibraryA(modName);
 
-            ULONG_PTR* pThunkRef = (ULONG_PTR*)(pBase + pImportDescr->OriginalFirstThunk);
-            ULONG_PTR* pFuncRef = (ULONG_PTR*)(pBase + pImportDescr->FirstThunk);
+            ULONG_PTR* thunkRef = (ULONG_PTR*)(pBase + importDesc->OriginalFirstThunk);
+            ULONG_PTR* funcRef = (ULONG_PTR*)(pBase + importDesc->FirstThunk);
+            if (!importDesc->OriginalFirstThunk) thunkRef = funcRef;
 
-            if (!pImportDescr->OriginalFirstThunk)
-                pThunkRef = pFuncRef;
-
-            for (; *pThunkRef; ++pThunkRef, ++pFuncRef) {
-                if (IMAGE_SNAP_BY_ORDINAL(*pThunkRef)) {
-                    *pFuncRef = (ULONG_PTR)_GetProcAddress(hDll, (char*)(*pThunkRef & 0xFFFF));
+            for (; *thunkRef; ++thunkRef, ++funcRef) {
+                if (IMAGE_SNAP_BY_ORDINAL(*thunkRef)) {
+                    *funcRef = (ULONG_PTR)_GetProcAddress(hDll, (char*)(*thunkRef & 0xFFFF));
                 } else {
-                    auto* pImport = (IMAGE_IMPORT_BY_NAME*)(pBase + (*pThunkRef));
-                    *pFuncRef = (ULONG_PTR)_GetProcAddress(hDll, pImport->Name);
+                    auto* importByName = (IMAGE_IMPORT_BY_NAME*)(pBase + *thunkRef);
+                    *funcRef = (ULONG_PTR)_GetProcAddress(hDll, importByName->Name);
                 }
             }
-            ++pImportDescr;
+            ++importDesc;
         }
     }
 
-    // TLS callbacks
+    // TLS
     if (pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size) {
-        auto* pTLS = (IMAGE_TLS_DIRECTORY*)(pBase + pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress);
-        auto* pCallback = (PIMAGE_TLS_CALLBACK*)pTLS->AddressOfCallBacks;
-        for (; pCallback && *pCallback; ++pCallback)
-            (*pCallback)(pBase, DLL_PROCESS_ATTACH, nullptr);
+        auto* tls = (IMAGE_TLS_DIRECTORY*)(pBase +
+            pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress);
+        auto* cb = (PIMAGE_TLS_CALLBACK*)tls->AddressOfCallBacks;
+        for (; cb && *cb; ++cb)
+            (*cb)(pBase, DLL_PROCESS_ATTACH, nullptr);
     }
 
-    // SEH / Exception support
-    bool ExceptionSupportFailed = false;
+    // SEH
+    bool sehFailed = false;
 #ifdef _WIN64
     if (pData->SEHSupport) {
-        auto excep = pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        auto& excep = pOpt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
         if (excep.Size) {
             if (!_RtlAddFunctionTable(
                 (IMAGE_RUNTIME_FUNCTION_ENTRY*)(pBase + excep.VirtualAddress),
-                excep.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY),
-                (DWORD64)pBase)) {
-                ExceptionSupportFailed = true;
+                excep.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY), (DWORD64)pBase)) {
+                sehFailed = true;
             }
         }
     }
 #endif
 
-    // Call DllMain
     _DllMain((HINSTANCE)pBase, pData->fdwReasonParam, pData->reservedParam);
-
-    pData->hMod = ExceptionSupportFailed ?
-        (HINSTANCE)0x505050 : (HINSTANCE)pBase;
+    pData->hMod = sehFailed ? (HINSTANCE)0x505050 : (HINSTANCE)pBase;
 }
+
+void __stdcall ShellcodeEnd() {} // marker for size calculation
+
+#pragma code_seg()
 #pragma runtime_checks("", restore)
 #pragma optimize("", on)
 
@@ -525,70 +515,102 @@ void __stdcall Shellcode(MANUAL_MAPPING_DATA* pData) {
 // Main
 // ═══════════════════════════════════════════
 int main(int argc, char* argv[]) {
-    SetConsoleTitleA("Nyx Injector v1.0");
+    SetConsoleTitleA("Nyx Injector v1.1");
     std::cout << "========================================\n";
-    std::cout << "  Nyx Injector v1.0\n";
+    std::cout << "  Nyx Injector v1.1\n";
     std::cout << "  Handle Hijack + Manual Map\n";
     std::cout << "========================================\n\n";
 
-    if (argc < 2) {
-        std::cout << "Usage: nyx_injector.exe <dll_path> [process_name]\n";
-        std::cout << "Example: nyx_injector.exe cheat.dll cs2.exe\n\n";
-        std::cout << "Or drag & drop DLL onto this exe.\n";
-        return 1;
+    if (!IsAdmin()) {
+        std::cout << "[!] WARNING: Not running as Admin. Injection may fail.\n";
+        std::cout << "[!] Right-click -> Run as Administrator for best results.\n\n";
     }
 
-    std::string dllPath = argv[1];
-    std::string processName = (argc >= 3) ? argv[2] : "cs2.exe";
+    std::string dllPath;
+    std::string processName = "cs2.exe";
 
-    // Read DLL file
+    if (argc >= 2) {
+        dllPath = argv[1];
+        if (argc >= 3) processName = argv[2];
+    } else {
+        std::cout << "DLL path: ";
+        std::getline(std::cin, dllPath);
+        if (dllPath.empty()) {
+            std::cout << "[-] No DLL specified\n";
+            system("pause");
+            return 1;
+        }
+        std::cout << "Process [cs2.exe]: ";
+        std::string input;
+        std::getline(std::cin, input);
+        if (!input.empty()) processName = input;
+    }
+
+    // Strip quotes
+    while (!dllPath.empty() && (dllPath.front() == '"' || dllPath.front() == ' '))
+        dllPath.erase(dllPath.begin());
+    while (!dllPath.empty() && (dllPath.back() == '"' || dllPath.back() == ' '))
+        dllPath.pop_back();
+
     std::ifstream file(dllPath, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
-        std::cout << "[-] Cannot open DLL: " << dllPath << "\n";
+        std::cout << "[-] Cannot open: " << dllPath << "\n";
+        system("pause");
         return 1;
     }
 
     SIZE_T fileSize = file.tellg();
     file.seekg(0, std::ios::beg);
-
     std::vector<BYTE> fileData(fileSize);
     file.read((char*)fileData.data(), fileSize);
     file.close();
 
-    std::cout << "[*] DLL loaded: " << dllPath << " (" << fileSize << " bytes)\n";
+    std::cout << "[*] DLL: " << dllPath << " (" << fileSize << " bytes)\n";
 
-    // Wait for target process
-    std::cout << "[*] Waiting for " << processName << "...\n";
-    DWORD pid = WaitForProcess(processName.c_str(), 60);
-    if (!pid) {
-        std::cout << "[-] Process not found within timeout\n";
-        return 1;
-    }
-    std::cout << "[+] Found " << processName << " (PID: " << pid << ")\n";
-
-    // Hijack handle
-    std::cout << "[*] Hijacking process handle...\n";
-    HANDLE hProc = HijackProcessHandle(pid);
-    if (!hProc) {
-        std::cout << "[-] Failed to hijack handle, trying direct open...\n";
-        hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
-        if (!hProc) {
-            std::cout << "[-] All access methods failed\n";
-            return 1;
+    std::cout << "[*] Waiting for game...\n";
+    DWORD pid = 0;
+    if (_stricmp(processName.c_str(), "cs2.exe") == 0 ||
+        _stricmp(processName.c_str(), "cs2") == 0) {
+        pid = WaitForGameProcess(60);
+    } else {
+        auto start = GetTickCount64();
+        while (!pid && GetTickCount64() - start < 60000) {
+            pid = FindProcess(processName.c_str());
+            if (!pid) Sleep(200);
         }
     }
-    std::cout << "[+] Handle acquired: 0x" << std::hex << (uintptr_t)hProc << std::dec << "\n";
 
-    // Inject
-    std::cout << "[*] Injecting...\n";
+    if (!pid) {
+        std::cout << "[-] Process not found (60s timeout)\n";
+        system("pause");
+        return 1;
+    }
+    std::cout << "[+] Found PID: " << pid << "\n";
+
+    std::cout << "[*] Hijacking handle...\n";
+    HANDLE hProc = HijackProcessHandle(pid);
+    if (!hProc) {
+        std::cout << "[*] Hijack failed, direct open...\n";
+        hProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    }
+    if (!hProc) {
+        std::cout << "[-] Cannot open process. Run as Admin.\n";
+        system("pause");
+        return 1;
+    }
+    std::cout << "[+] Handle OK\n";
+
+    std::cout << "[*] Injecting...\n\n";
     bool success = ManualMap(hProc, fileData.data(), fileSize);
 
-    if (success) {
-        std::cout << "\n[+] INJECTION SUCCESSFUL\n";
-    } else {
-        std::cout << "\n[-] INJECTION FAILED\n";
-    }
+    std::cout << "\n";
+    if (success)
+        std::cout << "[+] SUCCESS. DLL injected.\n";
+    else
+        std::cout << "[-] FAILED.\n";
 
     CloseHandle(hProc);
+    std::cout << "\n";
+    system("pause");
     return success ? 0 : 1;
 }
